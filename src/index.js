@@ -1,4 +1,7 @@
 
+const MAX_PLAYERS = 20;
+const HEARTBEAT_TIMEOUT = 30000;
+
 export class GameRooms {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -6,17 +9,36 @@ export class GameRooms {
   }
 
   async fetch(request) {
+    const url = new URL(request.url);
+
     if (request.headers.get("Upgrade") !== "websocket") {
-      return new Response("Eskogames WebSocket server is online!");
+      return new Response("Connect using WebSocket.", {
+        headers: { "Content-Type": "text/plain" }
+      });
     }
 
-    const url = new URL(request.url);
     const key = (url.searchParams.get("key") || crypto.randomUUID()).slice(0, 80);
     const name = (url.searchParams.get("name") || "Player")
-      .replace(/[<>]/g, "")
-      .slice(0, 24);
+      .replace(/[<>]/g, "").slice(0, 24);
 
-    if (this.ctx.getWebSockets().length >= 20) {
+    const game = (url.searchParams.get("game") || "default")
+      .replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+
+    const room = (url.searchParams.get("room") || "1").slice(0, 48);
+
+    const existing = this.ctx.getWebSockets();
+    const now = Date.now();
+
+    const active = existing.filter(ws => {
+      try {
+        const p = ws.deserializeAttachment();
+        return p && now - p.lastSeen < HEARTBEAT_TIMEOUT;
+      } catch {
+        return false;
+      }
+    });
+
+    if (active.length >= MAX_PLAYERS) {
       return new Response("Room full", { status: 503 });
     }
 
@@ -25,15 +47,20 @@ export class GameRooms {
     const server = pair[1];
 
     this.ctx.acceptWebSocket(server);
+
     server.serializeAttachment({
       key,
       name,
-      state: { t: Date.now() }
+      game,
+      room,
+      lastSeen: now,
+      state: { t: now }
     });
 
     server.send(JSON.stringify({
       type: "CONNECTED",
-      room: 1
+      room,
+      count: active.length + 1
     }));
 
     this.broadcast();
@@ -53,39 +80,33 @@ export class GameRooms {
       return;
     }
 
-    const player = ws.deserializeAttachment() || {
-      key: crypto.randomUUID(),
-      name: "Player",
-      state: {}
-    };
+    const player = ws.deserializeAttachment();
+    if (!player) return;
 
-    if (data.type === "POS" && data.state) {
+    player.lastSeen = Date.now();
+
+    if (data.type === "POS" && data.state && typeof data.state === "object") {
       const state = { t: Date.now() };
 
       for (const field of ["x", "y", "z", "r", "s", "v", "dd"]) {
-        if (
-          typeof data.state[field] === "number" &&
-          Number.isFinite(data.state[field])
-        ) {
+        if (typeof data.state[field] === "number" &&
+            Number.isFinite(data.state[field])) {
           state[field] = data.state[field];
         }
       }
 
       player.state = state;
-      ws.serializeAttachment(player);
+    }
+
+    ws.serializeAttachment(player);
+
+    if (data.type === "LEAVE") {
+      try { ws.close(1000, "Player left"); } catch {}
+      return;
+    }
+
+    if (data.type === "POS" || data.type === "HEARTBEAT") {
       this.broadcast();
-
-    } else if (data.type === "HEARTBEAT") {
-      player.state = {
-        ...(player.state || {}),
-        t: Date.now()
-      };
-      ws.serializeAttachment(player);
-
-    } else if (data.type === "LEAVE") {
-      try {
-        ws.close(1000, "Player left");
-      } catch {}
     }
   }
 
@@ -98,27 +119,31 @@ export class GameRooms {
   }
 
   broadcast() {
-    const sockets = this.ctx.getWebSockets();
+    const now = Date.now();
 
-    const players = sockets.map(ws => {
+    const players = this.ctx.getWebSockets().map(ws => {
       try {
         const p = ws.deserializeAttachment();
 
-        return p
-          ? { key: p.key, name: p.name, ...(p.state || {}) }
-          : null;
+        if (!p || now - p.lastSeen > HEARTBEAT_TIMEOUT) return null;
+
+        return {
+          key: p.key,
+          name: p.name,
+          ...(p.state || {})
+        };
       } catch {
         return null;
       }
     }).filter(Boolean);
 
-    for (const ws of sockets) {
+    for (const ws of this.ctx.getWebSockets()) {
       try {
         const own = ws.deserializeAttachment();
 
         ws.send(JSON.stringify({
           type: "STATE",
-          room: 1,
+          room: own?.room || "1",
           count: players.length,
           peers: players.filter(p => p.key !== own?.key)
         }));
@@ -132,15 +157,12 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/" || url.pathname === "/health") {
-      return new Response(
-        "Eskogames multiplayer room is online!",
-        {
-          headers: {
-            "content-type": "text/plain; charset=utf-8",
-            "access-control-allow-origin": "*"
-          }
+      return new Response("Eskogames multiplayer room is online!", {
+        headers: {
+          "Content-Type": "text/plain",
+          "Access-Control-Allow-Origin": "*"
         }
-      );
+      });
     }
 
     if (url.pathname !== "/ws") {
@@ -148,10 +170,12 @@ export default {
     }
 
     const game = (url.searchParams.get("game") || "default")
-      .replace(/[^a-zA-Z0-9_-]/g, "")
-      .slice(0, 48) || "default";
+      .replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
 
-    const id = env.GAME_ROOMS.idFromName(game);
+    const room = (url.searchParams.get("room") || "1").slice(0, 48);
+
+    const id = env.GAME_ROOMS.idFromName(game + "-" + room);
+
     return env.GAME_ROOMS.get(id).fetch(request);
   }
 };
